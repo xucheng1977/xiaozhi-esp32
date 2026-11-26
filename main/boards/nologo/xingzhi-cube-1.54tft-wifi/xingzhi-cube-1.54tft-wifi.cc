@@ -16,7 +16,395 @@
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
 
+#include <ctime>
+#include <cstring>
+#include <string>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
 #define TAG "XINGZHI_CUBE_1_54TFT_WIFI"
+
+// ============================================================================
+// 天气模块（免 API Key）：ip-api.com 定位 -> Open-Meteo 天气（均走 HTTP）
+// 后台任务定时刷新到全局缓存；UI 线程只读缓存，不阻塞显示
+// ============================================================================
+static std::atomic<float> g_weather_temp{0.0f};
+static std::atomic<int>   g_weather_code{-1};     // WMO code，-1=未获取
+static std::atomic<bool>  g_weather_ready{false};
+
+static const char* WeatherText(int code) {
+    if (code == 0) return "晴";
+    if (code == 1) return "少云";
+    if (code == 2) return "多云";
+    if (code == 3) return "阴";
+    if (code == 45 || code == 48) return "雾";
+    if (code >= 51 && code <= 57) return "毛毛雨";
+    if (code >= 61 && code <= 67) return "雨";
+    if (code >= 71 && code <= 77) return "雪";
+    if (code >= 80 && code <= 82) return "阵雨";
+    if (code >= 85 && code <= 86) return "阵雪";
+    if (code >= 95) return "雷雨";
+    return "";
+}
+
+static bool HttpGetJson(const std::string& url, std::string& out) {
+    auto network = Board::GetInstance().GetNetwork();
+    if (network == nullptr) return false;
+    auto http = network->CreateHttp(0);
+    if (http == nullptr) return false;
+    http->SetHeader("User-Agent", "xiaozhi-clock/1.0");
+    bool ok = false;
+    if (auto opened = http->Open("GET", url); opened) {
+        auto code = http->GetStatusCode();
+        if (code && *code == 200) {
+            out = http->ReadAll();
+            ok = !out.empty();
+        }
+    }
+    http->Close();
+    return ok;
+}
+
+static bool ParseLatLon(const std::string& body, double& lat, double& lon) {
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return false;
+    cJSON* a = cJSON_GetObjectItemCaseSensitive(root, "lat");
+    cJSON* o = cJSON_GetObjectItemCaseSensitive(root, "lon");
+    bool ok = cJSON_IsNumber(a) && cJSON_IsNumber(o);
+    if (ok) { lat = a->valuedouble; lon = o->valuedouble; }
+    cJSON_Delete(root);
+    return ok;
+}
+
+static bool ParseWeather(const std::string& body, float& temp, int& code) {
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return false;
+    cJSON* cur = cJSON_GetObjectItemCaseSensitive(root, "current");
+    bool ok = false;
+    if (cJSON_IsObject(cur)) {
+        cJSON* t = cJSON_GetObjectItemCaseSensitive(cur, "temperature_2m");
+        cJSON* w = cJSON_GetObjectItemCaseSensitive(cur, "weather_code");
+        if (cJSON_IsNumber(t) && cJSON_IsNumber(w)) {
+            temp = (float)t->valuedouble;
+            code = w->valueint;
+            ok = true;
+        }
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+static void WeatherTask(void*) {
+    vTaskDelay(pdMS_TO_TICKS(20000));   // 等 Wi-Fi 连接与校时
+    double lat = 39.9042, lon = 116.4074;  // 定位失败时兜底：北京
+    bool located = false;
+    char url[192];
+
+    while (true) {
+        if (!located) {
+            std::string body;
+            if (HttpGetJson("http://ip-api.com/json/?fields=status,lat,lon", body)) {
+                double la, lo;
+                if (ParseLatLon(body, la, lo)) {
+                    lat = la; lon = lo; located = true;
+                    ESP_LOGI(TAG, "Weather location: %.4f, %.4f", lat, lon);
+                }
+            }
+        }
+        snprintf(url, sizeof(url),
+                 "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+                 "&current=temperature_2m,weather_code&timezone=Asia%%2FShanghai",
+                 lat, lon);
+        std::string body;
+        float temp = 0; int code = -1;
+        if (HttpGetJson(url, body) && ParseWeather(body, temp, code)) {
+            g_weather_temp.store(temp);
+            g_weather_code.store(code);
+            g_weather_ready.store(true);
+            ESP_LOGI(TAG, "Weather updated: %.1f C, code=%d", temp, code);
+        } else {
+            ESP_LOGW(TAG, "Weather fetch failed, retry in 60s");
+            vTaskDelay(pdMS_TO_TICKS(60000));
+            continue;
+        }
+        vTaskDelay(pdMS_TO_TICKS(30 * 60 * 1000));  // 每 30 分钟刷新
+    }
+}
+
+// ============================================================================
+// 农历转换表 1900-2100（标准 lunarInfo 数据表，低位 4bit=闰月，bit16=闰月天数）
+// ============================================================================
+static const uint32_t kLunarInfo[201] = {
+0x04bd8,0x04ae0,0x0a570,0x054d5,0x0d260,0x0d950,0x16554,0x056a0,0x09ad0,0x055d2,
+0x04ae0,0x0a5b6,0x0a4d0,0x0d250,0x1d255,0x0b540,0x0d6a0,0x0ada2,0x095b0,0x14977,
+0x04970,0x0a4b0,0x0b4b5,0x06a50,0x06d40,0x1ab54,0x02b60,0x09570,0x052f2,0x04970,
+0x06566,0x0d4a0,0x0ea50,0x06e95,0x05ad0,0x02b60,0x186e3,0x092e0,0x1c8d7,0x0c950,
+0x0d4a0,0x1d8a6,0x0b550,0x056a0,0x1a5b4,0x025d0,0x092d0,0x0d2b2,0x0a950,0x0b557,
+0x06ca0,0x0b550,0x15355,0x04da0,0x0a5b0,0x14573,0x052b0,0x0a9a8,0x0e950,0x06aa0,
+0x0aea6,0x0ab50,0x04b60,0x0aae4,0x0a570,0x05260,0x0f263,0x0d950,0x05b57,0x056a0,
+0x096d0,0x04dd5,0x04ad0,0x0a4d0,0x0d4d4,0x0d250,0x0d558,0x0b540,0x0b6a0,0x195a6,
+0x095b0,0x049b0,0x0a974,0x0a4b0,0x0b27a,0x06a50,0x06d40,0x0af46,0x0ab60,0x09570,
+0x04af5,0x04970,0x064b0,0x074a3,0x0ea50,0x06b58,0x055c0,0x0ab60,0x096d5,0x092e0,
+0x0c960,0x0d954,0x0d4a0,0x0da50,0x07552,0x056a0,0x0abb7,0x025d0,0x092d0,0x0cab5,
+0x0a950,0x0b4a0,0x0baa4,0x0ad50,0x055d9,0x04ba0,0x0a5b0,0x15176,0x052b0,0x0a930,
+0x07954,0x06aa0,0x0ad50,0x05b52,0x04b60,0x0a6e6,0x0a4e0,0x0d260,0x0ea65,0x0d530,
+0x05aa0,0x076a3,0x096d0,0x04afb,0x04ad0,0x0a4d0,0x1d0b6,0x0d250,0x0d520,0x0dd45,
+0x0b5a0,0x056d0,0x055b2,0x049b0,0x0a577,0x0a4b0,0x0aa50,0x1b255,0x06d20,0x0ada0,
+0x14b63,0x09370,0x049f8,0x04970,0x064b0,0x168a6,0x0ea50,0x06b20,0x1a6c4,0x0aae0,
+0x0a2e0,0x0d2e3,0x0c960,0x0d557,0x0d4a0,0x0da50,0x05d55,0x056a0,0x0a6d0,0x055d4,
+0x052d0,0x0a9b8,0x0a950,0x0b4a0,0x0b6a6,0x0ad50,0x055a0,0x0aba4,0x0a5b0,0x052b0,
+0x0b273,0x06930,0x07337,0x06aa0,0x0ad50,0x14b55,0x04b60,0x0a570,0x054e4,0x0d160,
+0x0e968,0x0d520,0x0daa0,0x16aa6,0x056d0,0x04ae0,0x0a9d4,0x0a2d0,0x0d150,0x0f252,0x0d520
+};
+
+static int LunarLeapMonth(int y) { return kLunarInfo[y - 1900] & 0xf; }
+static int LunarLeapDays(int y) {
+    if (LunarLeapMonth(y) == 0) return 0;
+    return (kLunarInfo[y - 1900] & 0x10000) ? 30 : 29;
+}
+static int LunarMonthDays(int y, int m) {
+    return (kLunarInfo[y - 1900] & (0x10000 >> m)) ? 30 : 29;
+}
+static int LunarYearDays(int y) {
+    int sum = 348;
+    for (int i = 0x8000; i > 0x8; i >>= 1) {
+        sum += (kLunarInfo[y - 1900] & i) ? 1 : 0;
+    }
+    return sum + LunarLeapDays(y);
+}
+
+// 公历 -> 农历：返回 年/月/日/是否闰月
+struct LunarDate { int year, month, day; bool leap; };
+static LunarDate SolarToLunar(int y, int m, int d) {
+    // 以 1900-01-31（农历1900年正月初一）为基准
+    struct tm base = {};
+    base.tm_year = 1900 - 1900; base.tm_mon = 0; base.tm_mday = 31;
+    base.tm_hour = 12; base.tm_min = 0; base.tm_sec = 0; base.tm_isdst = -1;
+    time_t base_ts = mktime(&base);
+
+    struct tm cur = {};
+    cur.tm_year = y - 1900; cur.tm_mon = m - 1; cur.tm_mday = d;
+    cur.tm_hour = 12; cur.tm_min = 0; cur.tm_sec = 0; cur.tm_isdst = -1;
+    time_t cur_ts = mktime(&cur);
+
+    int offset = (int)((cur_ts - base_ts) / 86400);
+    int temp = 0, i = 1900;
+    while (i < 2101 && offset > 0) {
+        temp = LunarYearDays(i);
+        offset -= temp;
+        i++;
+    }
+    if (offset < 0) { offset += temp; i--; }
+
+    int ly = i;
+    int leap = LunarLeapMonth(ly);
+    bool isLeap = false;
+    int mm = 1;
+    while (mm <= 12 && offset > 0) {
+        if (leap > 0 && mm == leap + 1 && !isLeap) {
+            mm--;
+            isLeap = true;
+            temp = LunarLeapDays(ly);
+        } else {
+            temp = LunarMonthDays(ly, mm);
+        }
+        if (isLeap && mm == leap + 1) isLeap = false;
+        offset -= temp;
+        mm++;
+    }
+    if (offset == 0 && leap > 0 && mm == leap + 1) {
+        if (isLeap) isLeap = false;
+        else { isLeap = true; mm--; }
+    }
+    if (offset < 0) { offset += temp; mm--; }
+    return { ly, mm, offset + 1, isLeap };
+}
+
+static const char* kGan[10] = { "甲","乙","丙","丁","戊","己","庚","辛","壬","癸" };
+static const char* kZhi[12] = { "子","丑","寅","卯","辰","巳","午","未","申","酉","戌","亥" };
+static const char* kLunarMonth[12] = {
+    "正","二","三","四","五","六","七","八","九","十","十一","十二"
+};
+static const char* kLunarDay[30] = {
+    "初一","初二","初三","初四","初五","初六","初七","初八","初九","初十",
+    "十一","十二","十三","十四","十五","十六","十七","十八","十九","二十",
+    "廿一","廿二","廿三","廿四","廿五","廿六","廿七","廿八","廿九","三十"
+};
+static const char* kWeek[7] = { "一","二","三","四","五","六","日" };
+
+// ============================================================================
+// 自定义显示类：待机时全屏时钟（日期/时间/农历），聊天时自动让位给多行字幕
+// 复用官方 SpiLcdDisplay 的 LVGL 主题、多行字幕、表情等全部能力
+// ============================================================================
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+
+class ClockLcdDisplay : public SpiLcdDisplay {
+public:
+    ClockLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+                    int width, int height, int offset_x, int offset_y,
+                    bool mirror_x, bool mirror_y, bool swap_xy)
+        : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y,
+                        mirror_x, mirror_y, swap_xy) {}
+
+    void SetupUI() override {
+        SpiLcdDisplay::SetupUI();   // 先建好官方 UI（含多行字幕）
+
+        DisplayLockGuard lock(this);
+        auto screen = lv_screen_active();
+
+        // 全屏时钟层：黑底，盖住官方 UI；聊天时隐藏
+        clock_root_ = lv_obj_create(screen);
+        lv_obj_set_size(clock_root_, LV_HOR_RES, LV_VER_RES);
+        lv_obj_set_style_radius(clock_root_, 0, 0);
+        lv_obj_set_style_pad_all(clock_root_, 0, 0);
+        lv_obj_set_style_border_width(clock_root_, 0, 0);
+        lv_obj_set_style_bg_color(clock_root_, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(clock_root_, LV_OPA_COVER, 0);
+        lv_obj_align(clock_root_, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_clear_flag(clock_root_, LV_OBJ_FLAG_SCROLLABLE);
+
+        // 第一行：大号秒数（参考图顶部白色大号数字 = 秒，如 20:36:25）
+        sec_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_font(sec_label_, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_color(sec_label_, lv_color_white(), 0);
+        lv_obj_set_style_text_align(sec_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(sec_label_, "00");
+        lv_obj_align(sec_label_, LV_ALIGN_TOP_MID, 0, 6);
+        lv_obj_set_style_transform_scale(sec_label_, 384, 0);  // 1.5x
+
+        // 第二行：月/日 + 星期
+        md_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_font(md_label_, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_color(md_label_, lv_color_white(), 0);
+        lv_obj_set_style_text_align(md_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(md_label_, "11/27  周四");
+        lv_obj_align(md_label_, LV_ALIGN_TOP_MID, 0, 50);
+
+        // 第三行：时间 HH:MM（青色小时+冒号，金色分钟，用两个 label 拼接）
+        time_hour_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_font(time_hour_label_, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
+        lv_label_set_text(time_hour_label_, "20:");
+        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -28, -6);
+        lv_obj_set_style_transform_scale(time_hour_label_, 640, 0); // 2.5x
+
+        time_min_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_font(time_min_label_, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
+        lv_label_set_text(time_min_label_, "36");
+        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 58, -6);
+        lv_obj_set_style_transform_scale(time_min_label_, 640, 0); // 2.5x
+
+        // 第四行：农历
+        lunar_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_font(lunar_label_, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_color(lunar_label_, lv_color_white(), 0);
+        lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(lunar_label_, "农历乙巳年十月初八");
+        lv_obj_align(lunar_label_, LV_ALIGN_BOTTOM_MID, 0, -8);
+
+        // 第五行：天气（农历上方，浅青色；未获取到时隐藏）
+        weather_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_font(weather_label_, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_color(weather_label_, lv_color_hex(0x7FD8DE), 0);
+        lv_obj_set_style_text_align(weather_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(weather_label_, "");
+        lv_obj_align(weather_label_, LV_ALIGN_BOTTOM_MID, 0, -34);
+        lv_obj_add_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
+
+        // 后台任务只启动一次（SetupUI 可能被调用多次）
+        static bool weather_task_started = false;
+        if (!weather_task_started) {
+            weather_task_started = true;
+            xTaskCreate(WeatherTask, "weather", 4096, nullptr, 1, nullptr);
+        }
+
+        lv_obj_add_flag(clock_root_, LV_OBJ_FLAG_HIDDEN);  // 由 UpdateStatusBar 控制
+        ESP_LOGI(TAG, "ClockLcdDisplay SetupUI done");
+    }
+
+    void UpdateStatusBar(bool update_all = false) override {
+        LvglDisplay::UpdateStatusBar(update_all);   // 保留官方音量/电量/状态图标刷新
+
+        DeviceState state = Application::GetInstance().GetDeviceState();
+        // kDeviceStateIdle=3（见 device_state.h）；仅待机显示全屏时钟
+        bool idle = (state == kDeviceStateIdle);
+
+        DisplayLockGuard lock(this);
+        if (clock_root_ == nullptr) return;
+
+        if (!idle) {
+            if (!lv_obj_has_flag(clock_root_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(clock_root_, LV_OBJ_FLAG_HIDDEN);
+            }
+            last_clock_min_ = -1;   // 回到待机时强制刷新全部
+            return;
+        }
+
+        time_t now = time(NULL);
+        struct tm* tm = localtime(&now);
+        if (tm == nullptr || tm->tm_year < (2025 - 1900)) return;  // 未校时不显示
+
+        char buf[16];
+        // 大号秒数：官方 clock timer 每秒触发一次，这里每次都写
+        // lv_label_set_text 内部对相同文本会跳过重绘，无额外开销
+        snprintf(buf, sizeof(buf), "%02d", tm->tm_sec);
+        lv_label_set_text(sec_label_, buf);
+
+        int cur_min = tm->tm_hour * 60 + tm->tm_min;
+        if (!update_all && cur_min == last_clock_min_) {
+            if (lv_obj_has_flag(clock_root_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(clock_root_, LV_OBJ_FLAG_HIDDEN);
+            }
+            return;  // 秒已刷新，其余按分钟更新
+        }
+        last_clock_min_ = cur_min;
+
+        // 月/日 + 星期（tm_wday: 0=周日）
+        snprintf(buf, sizeof(buf), "%02d/%02d  周%s", tm->tm_mon + 1, tm->tm_mday,
+                 kWeek[(tm->tm_wday + 6) % 7]);
+        lv_label_set_text(md_label_, buf);
+        // 时间
+        snprintf(buf, sizeof(buf), "%02d:", tm->tm_hour);
+        lv_label_set_text(time_hour_label_, buf);
+        snprintf(buf, sizeof(buf), "%02d", tm->tm_min);
+        lv_label_set_text(time_min_label_, buf);
+        // 农历
+        LunarDate ld = SolarToLunar(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
+        char lunar[48];
+        snprintf(lunar, sizeof(lunar), "农历%s%s年%s%s月%s",
+                 kGan[(ld.year - 4) % 10], kZhi[(ld.year - 4) % 12],
+                 ld.leap ? "闰" : "", kLunarMonth[ld.month - 1], kLunarDay[ld.day - 1]);
+        lv_label_set_text(lunar_label_, lunar);
+
+        // 天气（按分钟刷新，缓存由后台任务更新）
+        if (g_weather_ready.load()) {
+            int code = g_weather_code.load();
+            char weather[32];
+            snprintf(weather, sizeof(weather), "%s %.0f°C",
+                     WeatherText(code), g_weather_temp.load());
+            lv_label_set_text(weather_label_, weather);
+            if (lv_obj_has_flag(weather_label_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        if (lv_obj_has_flag(clock_root_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_clear_flag(clock_root_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+private:
+    lv_obj_t* clock_root_ = nullptr;
+    lv_obj_t* sec_label_ = nullptr;
+    lv_obj_t* md_label_ = nullptr;
+    lv_obj_t* time_hour_label_ = nullptr;
+    lv_obj_t* time_min_label_ = nullptr;
+    lv_obj_t* lunar_label_ = nullptr;
+    lv_obj_t* weather_label_ = nullptr;
+    int last_clock_min_ = -1;
+};
 
 class XINGZHI_CUBE_1_54TFT_WIFI : public WifiBoard {
 private:
@@ -146,7 +534,8 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, true));
 
-        display_ = new SpiLcdDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, 
+        // 仅这一行改动：用带时钟界面的 ClockLcdDisplay 替代 SpiLcdDisplay
+        display_ = new ClockLcdDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
@@ -172,7 +561,7 @@ public:
     virtual Display* GetDisplay() override {
         return display_;
     }
-    
+
     virtual Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         return &backlight;
