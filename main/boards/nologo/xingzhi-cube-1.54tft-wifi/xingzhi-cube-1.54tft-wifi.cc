@@ -33,19 +33,20 @@ static std::atomic<float> g_weather_temp{0.0f};
 static std::atomic<int>   g_weather_code{-1};     // WMO code，-1=未获取
 static std::atomic<bool>  g_weather_ready{false};
 
+// 天气符号 + 文字（符号用 UTF-8，主题字体带中文 fallback 可显示）
 static const char* WeatherText(int code) {
-    if (code == 0) return "晴";
-    if (code == 1) return "少云";
-    if (code == 2) return "多云";
-    if (code == 3) return "阴";
-    if (code == 45 || code == 48) return "雾";
-    if (code >= 51 && code <= 57) return "毛毛雨";
-    if (code >= 61 && code <= 67) return "雨";
-    if (code >= 71 && code <= 77) return "雪";
-    if (code >= 80 && code <= 82) return "阵雨";
-    if (code >= 85 && code <= 86) return "阵雪";
-    if (code >= 95) return "雷雨";
-    return "";
+    if (code == 0) return "☀晴";
+    if (code == 1) return "☀少云";
+    if (code == 2) return "⛅多云";
+    if (code == 3) return "☁阴";
+    if (code == 45 || code == 48) return "≡雾";
+    if (code >= 51 && code <= 57) return "☂毛毛雨";
+    if (code >= 61 && code <= 67) return "☂雨";
+    if (code >= 71 && code <= 77) return "❄雪";
+    if (code >= 80 && code <= 82) return "☂阵雨";
+    if (code >= 85 && code <= 86) return "❄阵雪";
+    if (code >= 95) return "⚡雷雨";
+    return "◌天气";
 }
 
 static bool HttpGetJson(const std::string& url, std::string& out) {
@@ -231,7 +232,7 @@ static const char* kLunarDay[30] = {
     "十一","十二","十三","十四","十五","十六","十七","十八","十九","二十",
     "廿一","廿二","廿三","廿四","廿五","廿六","廿七","廿八","廿九","三十"
 };
-static const char* kWeek[7] = { "一","二","三","四","五","六","日" };
+static const char* kWeek[7] = { "周一","周二","周三","周四","周五","周六","周日" };
 
 // ============================================================================
 // 自定义显示类：待机时全屏时钟（日期/时间/农历），聊天时自动让位给多行字幕
@@ -265,48 +266,57 @@ public:
         lv_obj_align(clock_root_, LV_ALIGN_TOP_MID, 0, 0);
         lv_obj_clear_flag(clock_root_, LV_OBJ_FLAG_SCROLLABLE);
 
-        // 第一行：大号秒数（参考图顶部白色大号数字 = 秒，如 20:36:25）
+        // 第一行：大号秒数（参考图顶部白色大号数字 = 秒）
         sec_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(sec_label_, lv_color_white(), 0);
         lv_obj_set_style_text_align(sec_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(sec_label_, "00");
-        lv_obj_align(sec_label_, LV_ALIGN_TOP_MID, 0, 6);
-        lv_obj_set_style_transform_scale(sec_label_, 384, 0);  // 1.5x
+        lv_obj_align(sec_label_, LV_ALIGN_TOP_MID, 0, 4);
+        lv_obj_set_style_transform_scale(sec_label_, 512, 0);  // 2.0x
 
-        // 第二行：月/日 + 星期
+        // 第二行：月/日（左） + 星期（右），拉开间距
         md_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(md_label_, lv_color_white(), 0);
-        lv_obj_set_style_text_align(md_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_text(md_label_, "11/27  周四");
-        lv_obj_align(md_label_, LV_ALIGN_TOP_MID, 0, 50);
+        lv_label_set_text(md_label_, "11/27");
+        lv_obj_align(md_label_, LV_ALIGN_TOP_MID, -58, 52);
 
-        // 第三行：时间 HH:MM（青色小时+冒号，金色分钟，用两个 label 拼接）
+        week_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_color(week_label_, lv_color_white(), 0);
+        lv_label_set_text(week_label_, "周四");
+        lv_obj_align(week_label_, LV_ALIGN_TOP_MID, 58, 52);
+
+        // 第三行：时间 HH:MM（青色小时+白色冒号，金色分钟，整体居中，间距拉大）
         time_hour_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(time_hour_label_, "20:");
-        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -30, -6);
-        lv_obj_set_style_transform_scale(time_hour_label_, 640, 0); // 2.5x
+        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -48, -14);
+        lv_obj_set_style_transform_scale(time_hour_label_, 896, 0); // 3.5x
 
         time_min_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
         lv_label_set_text(time_min_label_, "36");
-        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 45, -6);
-        lv_obj_set_style_transform_scale(time_min_label_, 640, 0); // 2.5x
+        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 62, -14);
+        lv_obj_set_style_transform_scale(time_min_label_, 896, 0); // 3.5x
 
         // 第四行：农历（时间下方，居中）
         lunar_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(lunar_label_, lv_color_white(), 0);
         lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(lunar_label_, "农历乙巳年十月初八");
-        lv_obj_align(lunar_label_, LV_ALIGN_CENTER, 0, 58);
+        lv_obj_align(lunar_label_, LV_ALIGN_CENTER, 0, 62);
 
-        // 第五行：天气（农历下方，浅青色；未获取到时隐藏）
+        // 第五行：天气（左，含符号+文字） + 温度（右），拉开间距，浅青色
         weather_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(weather_label_, lv_color_hex(0x7FD8DE), 0);
-        lv_obj_set_style_text_align(weather_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_text(weather_label_, "");
-        lv_obj_align(weather_label_, LV_ALIGN_CENTER, 0, 88);
+        lv_label_set_text(weather_label_, "晴");
+        lv_obj_align(weather_label_, LV_ALIGN_CENTER, -48, 96);
         lv_obj_add_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
+
+        temp_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_color(temp_label_, lv_color_hex(0x7FD8DE), 0);
+        lv_label_set_text(temp_label_, "12°C");
+        lv_obj_align(temp_label_, LV_ALIGN_CENTER, 48, 96);
+        lv_obj_add_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
 
         // 后台任务只启动一次（SetupUI 可能被调用多次）
         static bool weather_task_started = false;
@@ -356,10 +366,10 @@ public:
         }
         last_clock_min_ = cur_min;
 
-        // 月/日 + 星期（tm_wday: 0=周日）
-        snprintf(buf, sizeof(buf), "%02d/%02d  周%s", tm->tm_mon + 1, tm->tm_mday,
-                 kWeek[(tm->tm_wday + 6) % 7]);
+        // 月/日（左） + 星期（右），tm_wday: 0=周日
+        snprintf(buf, sizeof(buf), "%02d/%02d", tm->tm_mon + 1, tm->tm_mday);
         lv_label_set_text(md_label_, buf);
+        lv_label_set_text(week_label_, kWeek[(tm->tm_wday + 6) % 7]);
         // 时间
         snprintf(buf, sizeof(buf), "%02d:", tm->tm_hour);
         lv_label_set_text(time_hour_label_, buf);
@@ -373,15 +383,20 @@ public:
                  ld.leap ? "闰" : "", kLunarMonth[ld.month - 1], kLunarDay[ld.day - 1]);
         lv_label_set_text(lunar_label_, lunar);
 
-        // 天气（按分钟刷新，缓存由后台任务更新）
+        // 天气（按分钟刷新，缓存由后台任务更新）：符号+文字在左，温度在右
         if (g_weather_ready.load()) {
             int code = g_weather_code.load();
             char weather[32];
-            snprintf(weather, sizeof(weather), "%s %.0f°C",
-                     WeatherText(code), g_weather_temp.load());
+            snprintf(weather, sizeof(weather), "%s", WeatherText(code));
             lv_label_set_text(weather_label_, weather);
+            char temp[24];
+            snprintf(temp, sizeof(temp), "%.0f°C", g_weather_temp.load());
+            lv_label_set_text(temp_label_, temp);
             if (lv_obj_has_flag(weather_label_, LV_OBJ_FLAG_HIDDEN)) {
                 lv_obj_clear_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+            if (lv_obj_has_flag(temp_label_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
             }
         }
 
@@ -393,11 +408,13 @@ public:
 private:
     lv_obj_t* clock_root_ = nullptr;
     lv_obj_t* sec_label_ = nullptr;
-    lv_obj_t* md_label_ = nullptr;
+    lv_obj_t* md_label_ = nullptr;      // 月/日（左）
+    lv_obj_t* week_label_ = nullptr;    // 星期（右）
     lv_obj_t* time_hour_label_ = nullptr;
     lv_obj_t* time_min_label_ = nullptr;
     lv_obj_t* lunar_label_ = nullptr;
-    lv_obj_t* weather_label_ = nullptr;
+    lv_obj_t* weather_label_ = nullptr;     // 天气文字（左）
+    lv_obj_t* temp_label_ = nullptr;        // 温度（右）
     int last_clock_min_ = -1;
 };
 
