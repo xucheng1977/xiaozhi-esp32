@@ -34,19 +34,34 @@ static std::atomic<int>   g_weather_code{-1};     // WMO code，-1=未获取
 static std::atomic<bool>  g_weather_ready{false};
 
 // 天气符号 + 文字（符号用 UTF-8，主题字体带中文 fallback 可显示）
+// 天气文字（纯汉字，主题中文字体一定有字形；Unicode 天气符号如 ☀ 在 cbin 字库无字形会丢失）
 static const char* WeatherText(int code) {
-    if (code == 0) return "☀晴";
-    if (code == 1) return "☀少云";
-    if (code == 2) return "⛅多云";
-    if (code == 3) return "☁阴";
-    if (code == 45 || code == 48) return "≡雾";
-    if (code >= 51 && code <= 57) return "☂毛毛雨";
-    if (code >= 61 && code <= 67) return "☂雨";
-    if (code >= 71 && code <= 77) return "❄雪";
-    if (code >= 80 && code <= 82) return "☂阵雨";
-    if (code >= 85 && code <= 86) return "❄阵雪";
-    if (code >= 95) return "⚡雷雨";
-    return "◌天气";
+    if (code == 0) return "晴";
+    if (code == 1) return "少云";
+    if (code == 2) return "多云";
+    if (code == 3) return "阴";
+    if (code == 45 || code == 48) return "雾";
+    if (code >= 51 && code <= 57) return "毛毛雨";
+    if (code >= 61 && code <= 67) return "雨";
+    if (code >= 71 && code <= 77) return "雪";
+    if (code >= 80 && code <= 82) return "阵雨";
+    if (code >= 85 && code <= 86) return "阵雪";
+    if (code >= 95) return "雷雨";
+    return "天气";
+}
+
+// 用 LVGL 基本对象拼天气图标，不依赖字体字形（圆=太阳/云朵，小矩形=射线/雨丝/雪花/闪电）
+static lv_obj_t* IconPart(lv_obj_t* parent, int w, int h, int radius, uint32_t color, int x, int y) {
+    lv_obj_t* o = lv_obj_create(parent);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(o, LV_ALIGN_CENTER, x, y);
+    return o;
 }
 
 static bool HttpGetJson(const std::string& url, std::string& out) {
@@ -97,13 +112,15 @@ static bool ParseWeather(const std::string& body, float& temp, int& code) {
 }
 
 static void WeatherTask(void*) {
-    vTaskDelay(pdMS_TO_TICKS(8000));   // 等 Wi-Fi 连接与校时（缩短，天气更快出现）
+    vTaskDelay(pdMS_TO_TICKS(12000));  // 等 Wi-Fi 连接与校时
     double lat = 39.9042, lon = 116.4074;  // 定位失败时兜底：北京
     bool located = false;
+    bool location_tried = false;   // 定位只试一次；重试时不再卡在 ip-api 上
     char url[256];
 
     while (true) {
-        if (!located) {
+        if (!located && !location_tried) {
+            location_tried = true;
             std::string body;
             // 定位接口国内常不通，失败就直接用兜底坐标继续请求天气，不耽误
             if (HttpGetJson("http://ip-api.com/json/?fields=status,lat,lon", body)) {
@@ -286,27 +303,22 @@ public:
         lv_label_set_text(week_label_, "周四");
         lv_obj_align(week_label_, LV_ALIGN_TOP_MID, 58, 52);
 
-        // 第三行：时间 HH:MM（青色小时+金色分钟，整体居中）
-        // 用单个透明容器承载两个 label，容器居中 => 时间整体精确居中，不会偏右/裁切
-        time_box_ = lv_obj_create(clock_root_);
-        lv_obj_set_size(time_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_style_pad_all(time_box_, 0, 0);
-        lv_obj_set_style_border_width(time_box_, 0, 0);
-        lv_obj_set_style_bg_opa(time_box_, LV_OPA_TRANSP, 0);
-        lv_obj_clear_flag(time_box_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(time_box_, LV_ALIGN_CENTER, 0, -14);
-
-        time_hour_label_ = lv_label_create(time_box_);
+        // 第三行：时间 HH:MM（青色小时+金色分钟）
+        // 直接挂在 clock_root_ 上，用对称坐标精确居中。
+        // ⚠️ 不要用 LV_SIZE_CONTENT 容器 + LEFT_MID/RIGHT_MID 子对齐：
+        //    容器尺寸依赖子对象、子对象位置又依赖容器尺寸 → 循环依赖导致宽度塌陷，
+        //    两个 label 重叠在中心只剩一个小块（实测时间消失）。
+        time_hour_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(time_hour_label_, "20:");
-        lv_obj_align(time_hour_label_, LV_ALIGN_LEFT_MID, 0, 0);
-        lv_obj_set_style_transform_scale(time_hour_label_, 704, 0); // 2.75x，降倍数更清晰
+        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -43, -14);
+        lv_obj_set_style_transform_scale(time_hour_label_, 768, 0); // 3.0x
 
-        time_min_label_ = lv_label_create(time_box_);
+        time_min_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
         lv_label_set_text(time_min_label_, "36");
-        lv_obj_align(time_min_label_, LV_ALIGN_RIGHT_MID, 0, 0);
-        lv_obj_set_style_transform_scale(time_min_label_, 704, 0); // 2.75x
+        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 60, -14);
+        lv_obj_set_style_transform_scale(time_min_label_, 768, 0); // 3.0x
 
         // 第四行：农历（时间下方，居中）
         lunar_label_ = lv_label_create(clock_root_);
@@ -315,11 +327,41 @@ public:
         lv_label_set_text(lunar_label_, "农历乙巳年十月初八");
         lv_obj_align(lunar_label_, LV_ALIGN_CENTER, 0, 62);
 
-        // 第五行：天气（左，含符号+文字） + 温度（右），拉开间距，浅青色
+        // 第五行：天气图标 + 天气文字（左） + 温度（右）
+        // 图标用 LVGL 基本对象拼出，不依赖字体字形（☀ 等符号在 cbin 字库无字形会丢失）
+        weather_icon_ = lv_obj_create(clock_root_);
+        lv_obj_set_size(weather_icon_, 24, 24);
+        lv_obj_set_style_pad_all(weather_icon_, 0, 0);
+        lv_obj_set_style_border_width(weather_icon_, 0, 0);
+        lv_obj_set_style_bg_opa(weather_icon_, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(weather_icon_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_align(weather_icon_, LV_ALIGN_CENTER, -72, 86);
+
+        // 太阳：核心圆 + 4 条射线
+        icon_sun_[0] = IconPart(weather_icon_, 10, 10, 5, 0xFFD54A, 0, -2);
+        icon_sun_[1] = IconPart(weather_icon_, 2, 4, 1, 0xFFD54A, 0, -9);
+        icon_sun_[2] = IconPart(weather_icon_, 2, 4, 1, 0xFFD54A, 0, 5);
+        icon_sun_[3] = IconPart(weather_icon_, 4, 2, 1, 0xFFD54A, -9, -2);
+        icon_sun_[4] = IconPart(weather_icon_, 4, 2, 1, 0xFFD54A, 9, -2);
+        // 云：3 个圆叠加
+        icon_cloud_[0] = IconPart(weather_icon_, 13, 8, 4, 0xE8F4F8, 0, 2);
+        icon_cloud_[1] = IconPart(weather_icon_, 8, 8, 4, 0xE8F4F8, -5, -1);
+        icon_cloud_[2] = IconPart(weather_icon_, 8, 8, 4, 0xE8F4F8, 5, -2);
+        // 降水：3 个点/条（颜色大小由 UpdateWeatherIcon 按天气切换）
+        icon_precip_[0] = IconPart(weather_icon_, 2, 4, 1, 0x7FD8FF, -6, 9);
+        icon_precip_[1] = IconPart(weather_icon_, 2, 4, 1, 0x7FD8FF, 0, 9);
+        icon_precip_[2] = IconPart(weather_icon_, 2, 4, 1, 0x7FD8FF, 6, 9);
+        // 雾：3 条横线
+        icon_fog_[0] = IconPart(weather_icon_, 14, 2, 1, 0xB0C0C8, 0, -5);
+        icon_fog_[1] = IconPart(weather_icon_, 14, 2, 1, 0xB0C0C8, 0, 0);
+        icon_fog_[2] = IconPart(weather_icon_, 14, 2, 1, 0xB0C0C8, 0, 5);
+        // 初始全部隐藏，拿到天气后由 UpdateWeatherIcon 按需显示
+        UpdateWeatherIcon(0);
+
         weather_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(weather_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(weather_label_, "晴");
-        lv_obj_align(weather_label_, LV_ALIGN_CENTER, -48, 86);
+        lv_obj_align(weather_label_, LV_ALIGN_CENTER, -38, 86);
         lv_obj_add_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
 
         temp_label_ = lv_label_create(clock_root_);
@@ -327,6 +369,7 @@ public:
         lv_label_set_text(temp_label_, "12°C");
         lv_obj_align(temp_label_, LV_ALIGN_CENTER, 48, 86);
         lv_obj_add_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(weather_icon_, LV_OBJ_FLAG_HIDDEN);
 
         // 后台任务只启动一次（SetupUI 可能被调用多次）
         static bool weather_task_started = false;
@@ -399,6 +442,7 @@ public:
             char weather[32];
             snprintf(weather, sizeof(weather), "%s", WeatherText(code));
             lv_label_set_text(weather_label_, weather);
+            UpdateWeatherIcon(code);   // 按天气切换图标（太阳/云/雨/雪/雾）
             char temp[24];
             snprintf(temp, sizeof(temp), "%.0f°C", g_weather_temp.load());
             lv_label_set_text(temp_label_, temp);
@@ -407,6 +451,9 @@ public:
             }
             if (lv_obj_has_flag(temp_label_, LV_OBJ_FLAG_HIDDEN)) {
                 lv_obj_clear_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+            if (lv_obj_has_flag(weather_icon_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(weather_icon_, LV_OBJ_FLAG_HIDDEN);
             }
         }
 
@@ -420,13 +467,51 @@ private:
     lv_obj_t* sec_label_ = nullptr;
     lv_obj_t* md_label_ = nullptr;      // 月/日（左）
     lv_obj_t* week_label_ = nullptr;    // 星期（右）
-    lv_obj_t* time_box_ = nullptr;          // 时间容器（精确居中）
     lv_obj_t* time_hour_label_ = nullptr;
     lv_obj_t* time_min_label_ = nullptr;
     lv_obj_t* lunar_label_ = nullptr;
     lv_obj_t* weather_label_ = nullptr;     // 天气文字（左）
     lv_obj_t* temp_label_ = nullptr;        // 温度（右）
+    lv_obj_t* weather_icon_ = nullptr;      // 天气图标容器
+    lv_obj_t* icon_sun_[5] = {nullptr};     // 太阳核心+4射线
+    lv_obj_t* icon_cloud_[3] = {nullptr};   // 云朵3圆
+    lv_obj_t* icon_precip_[3] = {nullptr};  // 降水3点
+    lv_obj_t* icon_fog_[3] = {nullptr};     // 雾3横线
     int last_clock_min_ = -1;
+
+    static void ShowPart(lv_obj_t* o, bool show) {
+        if (o == nullptr) return;
+        if (show) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // 按天气 code 切换图标各部件显示
+    void UpdateWeatherIcon(int code) {
+        bool sun = (code == 0 || code == 1);
+        bool cloud = (code >= 1 && code <= 3) || (code == 45 || code == 48) ||
+                     (code >= 51 && code <= 67) || (code >= 71 && code <= 77) ||
+                     (code >= 80 && code <= 86) || (code >= 95);
+        bool precip = (code >= 51 && code <= 67) || (code >= 71 && code <= 77) ||
+                      (code >= 80 && code <= 86) || (code >= 95);
+        bool snow = (code >= 71 && code <= 77) || (code >= 85 && code <= 86);
+        bool thunder = (code >= 95);
+        bool fog = (code == 45 || code == 48);
+
+        for (int i = 0; i < 5; ++i) ShowPart(icon_sun_[i], sun);
+        for (int i = 0; i < 3; ++i) ShowPart(icon_cloud_[i], cloud);
+        // 降水：雪=白色圆点、雷雨=黄色、其余=蓝色雨丝
+        uint32_t precip_color = thunder ? 0xFFD54A : (snow ? 0xFFFFFF : 0x7FD8FF);
+        int precip_w = snow ? 3 : 2;
+        int precip_h = snow ? 3 : 4;
+        for (int i = 0; i < 3; ++i) {
+            if (icon_precip_[i] != nullptr) {
+                lv_obj_set_style_bg_color(icon_precip_[i], lv_color_hex(precip_color), 0);
+                lv_obj_set_size(icon_precip_[i], precip_w, precip_h);
+            }
+            ShowPart(icon_precip_[i], precip);
+        }
+        for (int i = 0; i < 3; ++i) ShowPart(icon_fog_[i], fog);
+    }
 };
 
 class XINGZHI_CUBE_1_54TFT_WIFI : public WifiBoard {
