@@ -237,7 +237,8 @@ static const char* kWeek[7] = { "一","二","三","四","五","六","日" };
 // 自定义显示类：待机时全屏时钟（日期/时间/农历），聊天时自动让位给多行字幕
 // 复用官方 SpiLcdDisplay 的 LVGL 主题、多行字幕、表情等全部能力
 // ============================================================================
-LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+// 字体：不显式设置，继承官方主题字体（含中文 fallback 动态字形缓存）
+// 若指定裸 BUILTIN_TEXT_FONT（纯 ASCII），中文会全部显示为空白
 
 class ClockLcdDisplay : public SpiLcdDisplay {
 public:
@@ -266,7 +267,6 @@ public:
 
         // 第一行：大号秒数（参考图顶部白色大号数字 = 秒，如 20:36:25）
         sec_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_font(sec_label_, &BUILTIN_TEXT_FONT, 0);
         lv_obj_set_style_text_color(sec_label_, lv_color_white(), 0);
         lv_obj_set_style_text_align(sec_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(sec_label_, "00");
@@ -275,7 +275,6 @@ public:
 
         // 第二行：月/日 + 星期
         md_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_font(md_label_, &BUILTIN_TEXT_FONT, 0);
         lv_obj_set_style_text_color(md_label_, lv_color_white(), 0);
         lv_obj_set_style_text_align(md_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(md_label_, "11/27  周四");
@@ -283,34 +282,30 @@ public:
 
         // 第三行：时间 HH:MM（青色小时+冒号，金色分钟，用两个 label 拼接）
         time_hour_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_font(time_hour_label_, &BUILTIN_TEXT_FONT, 0);
         lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(time_hour_label_, "20:");
-        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -28, -6);
+        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -30, -6);
         lv_obj_set_style_transform_scale(time_hour_label_, 640, 0); // 2.5x
 
         time_min_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_font(time_min_label_, &BUILTIN_TEXT_FONT, 0);
         lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
         lv_label_set_text(time_min_label_, "36");
-        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 58, -6);
+        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 45, -6);
         lv_obj_set_style_transform_scale(time_min_label_, 640, 0); // 2.5x
 
-        // 第四行：农历
+        // 第四行：农历（时间下方，居中）
         lunar_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_font(lunar_label_, &BUILTIN_TEXT_FONT, 0);
         lv_obj_set_style_text_color(lunar_label_, lv_color_white(), 0);
         lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(lunar_label_, "农历乙巳年十月初八");
-        lv_obj_align(lunar_label_, LV_ALIGN_BOTTOM_MID, 0, -8);
+        lv_obj_align(lunar_label_, LV_ALIGN_CENTER, 0, 58);
 
-        // 第五行：天气（农历上方，浅青色；未获取到时隐藏）
+        // 第五行：天气（农历下方，浅青色；未获取到时隐藏）
         weather_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_font(weather_label_, &BUILTIN_TEXT_FONT, 0);
         lv_obj_set_style_text_color(weather_label_, lv_color_hex(0x7FD8DE), 0);
         lv_obj_set_style_text_align(weather_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(weather_label_, "");
-        lv_obj_align(weather_label_, LV_ALIGN_BOTTOM_MID, 0, -34);
+        lv_obj_align(weather_label_, LV_ALIGN_CENTER, 0, 88);
         lv_obj_add_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
 
         // 后台任务只启动一次（SetupUI 可能被调用多次）
