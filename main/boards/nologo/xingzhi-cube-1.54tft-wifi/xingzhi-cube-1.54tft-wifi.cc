@@ -346,7 +346,7 @@ public:
         struct tm* tm = localtime(&now);
         if (tm == nullptr || tm->tm_year < (2025 - 1900)) return;  // 未校时不显示
 
-        char buf[16];
+        char buf[32];
         // 大号秒数：官方 clock timer 每秒触发一次，这里每次都写
         // lv_label_set_text 内部对相同文本会跳过重绘，无额外开销
         snprintf(buf, sizeof(buf), "%02d", tm->tm_sec);
