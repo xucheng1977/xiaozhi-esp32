@@ -97,14 +97,15 @@ static bool ParseWeather(const std::string& body, float& temp, int& code) {
 }
 
 static void WeatherTask(void*) {
-    vTaskDelay(pdMS_TO_TICKS(20000));   // 等 Wi-Fi 连接与校时
+    vTaskDelay(pdMS_TO_TICKS(8000));   // 等 Wi-Fi 连接与校时（缩短，天气更快出现）
     double lat = 39.9042, lon = 116.4074;  // 定位失败时兜底：北京
     bool located = false;
-    char url[192];
+    char url[256];
 
     while (true) {
         if (!located) {
             std::string body;
+            // 定位接口国内常不通，失败就直接用兜底坐标继续请求天气，不耽误
             if (HttpGetJson("http://ip-api.com/json/?fields=status,lat,lon", body)) {
                 double la, lo;
                 if (ParseLatLon(body, la, lo)) {
@@ -125,11 +126,11 @@ static void WeatherTask(void*) {
             g_weather_ready.store(true);
             ESP_LOGI(TAG, "Weather updated: %.1f C, code=%d", temp, code);
         } else {
-            ESP_LOGW(TAG, "Weather fetch failed, retry in 60s");
-            vTaskDelay(pdMS_TO_TICKS(60000));
+            ESP_LOGW(TAG, "Weather fetch failed (lat=%.2f lon=%.2f), retry in 20s", lat, lon);
+            vTaskDelay(pdMS_TO_TICKS(20000));
             continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(30 * 60 * 1000));  // 每 30 分钟刷新
+        vTaskDelay(pdMS_TO_TICKS(10 * 60 * 1000));  // 每 10 分钟刷新
     }
 }
 
@@ -266,13 +267,13 @@ public:
         lv_obj_align(clock_root_, LV_ALIGN_TOP_MID, 0, 0);
         lv_obj_clear_flag(clock_root_, LV_OBJ_FLAG_SCROLLABLE);
 
-        // 第一行：大号秒数（参考图顶部白色大号数字 = 秒）
+        // 第一行：大号秒数（参考图顶部白色大号数字 = 秒，屏幕正中）
         sec_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(sec_label_, lv_color_white(), 0);
         lv_obj_set_style_text_align(sec_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(sec_label_, "00");
         lv_obj_align(sec_label_, LV_ALIGN_TOP_MID, 0, 4);
-        lv_obj_set_style_transform_scale(sec_label_, 512, 0);  // 2.0x
+        lv_obj_set_style_transform_scale(sec_label_, 448, 0);  // 1.75x，居中不裁切
 
         // 第二行：月/日（左） + 星期（右），拉开间距
         md_label_ = lv_label_create(clock_root_);
@@ -285,18 +286,27 @@ public:
         lv_label_set_text(week_label_, "周四");
         lv_obj_align(week_label_, LV_ALIGN_TOP_MID, 58, 52);
 
-        // 第三行：时间 HH:MM（青色小时+白色冒号，金色分钟，整体居中，间距拉大）
-        time_hour_label_ = lv_label_create(clock_root_);
+        // 第三行：时间 HH:MM（青色小时+金色分钟，整体居中）
+        // 用单个透明容器承载两个 label，容器居中 => 时间整体精确居中，不会偏右/裁切
+        time_box_ = lv_obj_create(clock_root_);
+        lv_obj_set_size(time_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_all(time_box_, 0, 0);
+        lv_obj_set_style_border_width(time_box_, 0, 0);
+        lv_obj_set_style_bg_opa(time_box_, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(time_box_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_align(time_box_, LV_ALIGN_CENTER, 0, -14);
+
+        time_hour_label_ = lv_label_create(time_box_);
         lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(time_hour_label_, "20:");
-        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -48, -14);
-        lv_obj_set_style_transform_scale(time_hour_label_, 896, 0); // 3.5x
+        lv_obj_align(time_hour_label_, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_style_transform_scale(time_hour_label_, 704, 0); // 2.75x，降倍数更清晰
 
-        time_min_label_ = lv_label_create(clock_root_);
+        time_min_label_ = lv_label_create(time_box_);
         lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
         lv_label_set_text(time_min_label_, "36");
-        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 62, -14);
-        lv_obj_set_style_transform_scale(time_min_label_, 896, 0); // 3.5x
+        lv_obj_align(time_min_label_, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_style_transform_scale(time_min_label_, 704, 0); // 2.75x
 
         // 第四行：农历（时间下方，居中）
         lunar_label_ = lv_label_create(clock_root_);
@@ -309,13 +319,13 @@ public:
         weather_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(weather_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(weather_label_, "晴");
-        lv_obj_align(weather_label_, LV_ALIGN_CENTER, -48, 96);
+        lv_obj_align(weather_label_, LV_ALIGN_CENTER, -48, 86);
         lv_obj_add_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
 
         temp_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(temp_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(temp_label_, "12°C");
-        lv_obj_align(temp_label_, LV_ALIGN_CENTER, 48, 96);
+        lv_obj_align(temp_label_, LV_ALIGN_CENTER, 48, 86);
         lv_obj_add_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
 
         // 后台任务只启动一次（SetupUI 可能被调用多次）
@@ -410,6 +420,7 @@ private:
     lv_obj_t* sec_label_ = nullptr;
     lv_obj_t* md_label_ = nullptr;      // 月/日（左）
     lv_obj_t* week_label_ = nullptr;    // 星期（右）
+    lv_obj_t* time_box_ = nullptr;          // 时间容器（精确居中）
     lv_obj_t* time_hour_label_ = nullptr;
     lv_obj_t* time_min_label_ = nullptr;
     lv_obj_t* lunar_label_ = nullptr;
