@@ -294,9 +294,17 @@ static const char* kWeek[7] = { "周一","周二","周三","周四","周五","�
 // 字体：不显式设置，继承官方主题字体（含中文 fallback 动态字形缓存）
 // 若指定裸 BUILTIN_TEXT_FONT（纯 ASCII），中文会全部显示为空白
 
-// 构图 E：零 transform、零水平补偿。
-// 大字直接用项目现成的 font_noto_sans_basic_30_4，不再用 transform_scale。
-// 所有文本对象统一 LV_ALIGN_CENTER, 0, y，水平方向不可能跑偏。
+// 构图 E：所有文本对象统一 LV_ALIGN_CENTER, 0, y，水平方向不可能跑偏。
+// 时间放大只对「单个」label 做中心轴心缩放：
+// LVGL 9 的 transform pivot 默认左上角，直接缩放会按字宽右下溢；
+// 先把轴心设成文字中心 lv_pct(50)，放大后视觉中心保持不变。
+// 单 label + 中心轴心 = 小时/分钟不可能各自跑偏（双 label 才会）。
+static void SetScaleFromCenter(lv_obj_t* obj, uint16_t scale) {
+    lv_obj_set_style_transform_pivot_x(obj, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(obj, lv_pct(50), 0);
+    lv_obj_set_style_transform_scale(obj, scale, 0);
+}
+
 class ClockLcdDisplay : public SpiLcdDisplay {
 public:
     ClockLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
@@ -368,7 +376,7 @@ public:
         // 天气行默认就显示（太阳符号 + 占位文字），保证符号一定可见；
         // 后台拿到真实天气后由 UpdateStatusBar 更新内容。
 
-        // 中间：霓虹描边卡片放时间，大字用现成 30px 字库，不缩放
+        // 中间：霓虹描边卡片放时间，30px 字库 + 中心轴心放大到 2 倍
         time_card_ = lv_obj_create(clock_root_);
         lv_obj_set_size(time_card_, 190, 70);
         lv_obj_set_style_radius(time_card_, 12, 0);
@@ -387,6 +395,7 @@ public:
         lv_obj_set_style_text_align(time_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(time_label_, "#7FD8DE 20:##D4A85A 30#");
         lv_obj_align(time_label_, LV_ALIGN_CENTER, 0, 0);
+        SetScaleFromCenter(time_label_, 512);  // 2.0x，以文字中心为轴，居中不变
 
         // 日期 + 秒：一个 label，秒每秒刷新
         // 开启内联染色，只把秒的数字染红，"秒"字保持白色
