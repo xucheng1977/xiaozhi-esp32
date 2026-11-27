@@ -25,8 +25,8 @@
 
 #define TAG "XINGZHI_CUBE_1_54TFT_WIFI"
 
-// 项目里现成的大字号字库（官方另一个板型已在用，保证能编译）
-LV_FONT_DECLARE(font_puhui_basic_30_4);
+// 项目里现成的大字号字库（xiaozhi-fonts 组件中确实存在的符号）
+LV_FONT_DECLARE(font_noto_sans_basic_30_4);
 
 // ============================================================================
 // 天气模块（免 API Key）：ip-api.com 定位 -> Open-Meteo 天气（均走 HTTP）
@@ -295,7 +295,7 @@ static const char* kWeek[7] = { "周一","周二","周三","周四","周五","�
 // 若指定裸 BUILTIN_TEXT_FONT（纯 ASCII），中文会全部显示为空白
 
 // 构图 E：零 transform、零水平补偿。
-// 大字直接用项目现成的 font_puhui_basic_30_4，不再用 transform_scale。
+// 大字直接用项目现成的 font_noto_sans_basic_30_4，不再用 transform_scale。
 // 所有文本对象统一 LV_ALIGN_CENTER, 0, y，水平方向不可能跑偏。
 class ClockLcdDisplay : public SpiLcdDisplay {
 public:
@@ -383,7 +383,7 @@ public:
         // 小时青色、分钟金色：单 label 内联染色，整体居中
         time_label_ = lv_label_create(time_card_);
         lv_label_set_recolor(time_label_, true);
-        lv_obj_set_style_text_font(time_label_, &font_puhui_basic_30_4, 0);
+        lv_obj_set_style_text_font(time_label_, &font_noto_sans_basic_30_4, 0);
         lv_obj_set_style_text_align(time_label_, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(time_label_, "#7FD8DE 20:##D4A85A 30#");
         lv_obj_align(time_label_, LV_ALIGN_CENTER, 0, 0);
