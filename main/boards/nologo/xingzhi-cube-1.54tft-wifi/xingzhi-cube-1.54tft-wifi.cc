@@ -311,13 +311,15 @@ public:
         time_hour_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
         lv_label_set_text(time_hour_label_, "20:");
-        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -43, -14);
+        // transform_scale 放大后 LVGL 仍按未缩放尺寸定位，实测整体右移约 23px，
+        // 故两个 label 一起左移 25px 让时间视觉居中（hour -68 / min +35）。
+        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -68, -14);
         lv_obj_set_style_transform_scale(time_hour_label_, 768, 0); // 3.0x
 
         time_min_label_ = lv_label_create(clock_root_);
         lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
         lv_label_set_text(time_min_label_, "36");
-        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 60, -14);
+        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 35, -14);
         lv_obj_set_style_transform_scale(time_min_label_, 768, 0); // 3.0x
 
         // 第四行：农历（时间下方，居中）
