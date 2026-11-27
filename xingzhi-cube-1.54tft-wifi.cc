@@ -25,6 +25,9 @@
 
 #define TAG "XINGZHI_CUBE_1_54TFT_WIFI"
 
+// 项目里现成的大字号字库（xiaozhi-fonts 组件中确实存在的符号）
+LV_FONT_DECLARE(font_noto_sans_basic_30_4);
+
 // ============================================================================
 // 天气模块（免 API Key）：ip-api.com 定位 -> Open-Meteo 天气（均走 HTTP）
 // 后台任务定时刷新到全局缓存；UI 线程只读缓存，不阻塞显示
@@ -32,6 +35,7 @@
 static std::atomic<float> g_weather_temp{0.0f};
 static std::atomic<int>   g_weather_code{-1};     // WMO code，-1=未获取
 static std::atomic<bool>  g_weather_ready{false};
+static char g_city[32] = "北京";                 // 定位城市，定位失败时兜底
 
 // 天气符号 + 文字（符号用 UTF-8，主题字体带中文 fallback 可显示）
 // 天气文字（纯汉字，主题中文字体一定有字形；Unicode 天气符号如 ☀ 在 cbin 字库无字形会丢失）
@@ -93,6 +97,32 @@ static bool ParseLatLon(const std::string& body, double& lat, double& lon) {
     return ok;
 }
 
+static bool ParseCity(const std::string& body, char* out, size_t out_size) {
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return false;
+    cJSON* c = cJSON_GetObjectItemCaseSensitive(root, "city");
+    bool ok = cJSON_IsString(c) && c->valuestring != nullptr && c->valuestring[0] != '\0';
+    if (ok) snprintf(out, out_size, "%s", c->valuestring);
+    cJSON_Delete(root);
+    return ok;
+}
+
+// UTF-8 安全截断，防止长城市名把天气行挤出屏幕
+static void CopyCityDisplay(const char* src, char* dst, size_t dst_size, int max_chars) {
+    size_t i = 0, out = 0;
+    int n = 0;
+    while (src[i] != '\0' && n < max_chars) {
+        unsigned char c = (unsigned char)src[i];
+        size_t len = (c < 0x80) ? 1 : (((c & 0xE0) == 0xC0) ? 2 : (((c & 0xF0) == 0xE0) ? 3 : 4));
+        if (out + len + 1 > dst_size) break;
+        memcpy(dst + out, src + i, len);
+        out += len;
+        i += len;
+        n++;
+    }
+    dst[out] = '\0';
+}
+
 static bool ParseWeather(const std::string& body, float& temp, int& code) {
     cJSON* root = cJSON_Parse(body.c_str());
     if (root == nullptr) return false;
@@ -123,11 +153,16 @@ static void WeatherTask(void*) {
             location_tried = true;
             std::string body;
             // 定位接口国内常不通，失败就直接用兜底坐标继续请求天气，不耽误
-            if (HttpGetJson("http://ip-api.com/json/?fields=status,lat,lon", body)) {
+            if (HttpGetJson("http://ip-api.com/json/?fields=status,lat,lon,city&lang=zh-CN", body)) {
                 double la, lo;
                 if (ParseLatLon(body, la, lo)) {
                     lat = la; lon = lo; located = true;
                     ESP_LOGI(TAG, "Weather location: %.4f, %.4f", lat, lon);
+                }
+                char city[32];
+                if (ParseCity(body, city, sizeof(city))) {
+                    snprintf(g_city, sizeof(g_city), "%s", city);
+                    ESP_LOGI(TAG, "Weather city: %s", g_city);
                 }
             }
         }
@@ -259,6 +294,17 @@ static const char* kWeek[7] = { "周一","周二","周三","周四","周五","�
 // 字体：不显式设置，继承官方主题字体（含中文 fallback 动态字形缓存）
 // 若指定裸 BUILTIN_TEXT_FONT（纯 ASCII），中文会全部显示为空白
 
+// 构图 E：所有文本对象统一 LV_ALIGN_CENTER, 0, y，水平方向不可能跑偏。
+// 时间放大只对「单个」label 做中心轴心缩放：
+// LVGL 9 的 transform pivot 默认左上角，直接缩放会按字宽右下溢；
+// 先把轴心设成文字中心 lv_pct(50)，放大后视觉中心保持不变。
+// 单 label + 中心轴心 = 小时/分钟不可能各自跑偏（双 label 才会）。
+static void SetScaleFromCenter(lv_obj_t* obj, uint16_t scale) {
+    lv_obj_set_style_transform_pivot_x(obj, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(obj, lv_pct(50), 0);
+    lv_obj_set_style_transform_scale(obj, scale, 0);
+}
+
 class ClockLcdDisplay : public SpiLcdDisplay {
 public:
     ClockLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
@@ -284,60 +330,24 @@ public:
         lv_obj_align(clock_root_, LV_ALIGN_TOP_MID, 0, 0);
         lv_obj_clear_flag(clock_root_, LV_OBJ_FLAG_SCROLLABLE);
 
-        // 第一行：大号秒数（参考图顶部白色大号数字 = 秒，屏幕正中）
-        sec_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(sec_label_, lv_color_white(), 0);
-        lv_obj_set_style_text_align(sec_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_text(sec_label_, "00");
-        lv_obj_align(sec_label_, LV_ALIGN_TOP_MID, 0, 4);
-        lv_obj_set_style_transform_scale(sec_label_, 448, 0);  // 1.75x，居中不裁切
+        // 顶部：固定宽度容器放天气图标 + 城市天气温度
+        // 明确给 220x28，不用 LV_SIZE_CONTENT，避免循环依赖导致宽度塌陷
+        city_weather_box_ = lv_obj_create(clock_root_);
+        lv_obj_set_size(city_weather_box_, 220, 28);
+        lv_obj_set_style_pad_all(city_weather_box_, 0, 0);
+        lv_obj_set_style_border_width(city_weather_box_, 0, 0);
+        lv_obj_set_style_bg_opa(city_weather_box_, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(city_weather_box_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_align(city_weather_box_, LV_ALIGN_CENTER, 0, -88);
 
-        // 第二行：月/日（左） + 星期（右），拉开间距
-        md_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(md_label_, lv_color_white(), 0);
-        lv_label_set_text(md_label_, "11/27");
-        lv_obj_align(md_label_, LV_ALIGN_TOP_MID, -58, 52);
-
-        week_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(week_label_, lv_color_white(), 0);
-        lv_label_set_text(week_label_, "周四");
-        lv_obj_align(week_label_, LV_ALIGN_TOP_MID, 58, 52);
-
-        // 第三行：时间 HH:MM（青色小时+金色分钟）
-        // 直接挂在 clock_root_ 上，用对称坐标精确居中。
-        // ⚠️ 不要用 LV_SIZE_CONTENT 容器 + LEFT_MID/RIGHT_MID 子对齐：
-        //    容器尺寸依赖子对象、子对象位置又依赖容器尺寸 → 循环依赖导致宽度塌陷，
-        //    两个 label 重叠在中心只剩一个小块（实测时间消失）。
-        time_hour_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(time_hour_label_, lv_color_hex(0x7FD8DE), 0);
-        lv_label_set_text(time_hour_label_, "20:");
-        // transform_scale 放大后 LVGL 仍按未缩放尺寸定位，实测整体右移约 23px，
-        // 故两个 label 一起左移 25px 让时间视觉居中（hour -68 / min +35）。
-        lv_obj_align(time_hour_label_, LV_ALIGN_CENTER, -68, -14);
-        lv_obj_set_style_transform_scale(time_hour_label_, 768, 0); // 3.0x
-
-        time_min_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(time_min_label_, lv_color_hex(0xD4A85A), 0);
-        lv_label_set_text(time_min_label_, "36");
-        lv_obj_align(time_min_label_, LV_ALIGN_CENTER, 35, -14);
-        lv_obj_set_style_transform_scale(time_min_label_, 768, 0); // 3.0x
-
-        // 第四行：农历（时间下方，居中）
-        lunar_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(lunar_label_, lv_color_white(), 0);
-        lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_text(lunar_label_, "农历乙巳年十月初八");
-        lv_obj_align(lunar_label_, LV_ALIGN_CENTER, 0, 62);
-
-        // 第五行：天气图标 + 天气文字（左） + 温度（右）
         // 图标用 LVGL 基本对象拼出，不依赖字体字形（☀ 等符号在 cbin 字库无字形会丢失）
-        weather_icon_ = lv_obj_create(clock_root_);
+        weather_icon_ = lv_obj_create(city_weather_box_);
         lv_obj_set_size(weather_icon_, 24, 24);
         lv_obj_set_style_pad_all(weather_icon_, 0, 0);
         lv_obj_set_style_border_width(weather_icon_, 0, 0);
         lv_obj_set_style_bg_opa(weather_icon_, LV_OPA_TRANSP, 0);
         lv_obj_clear_flag(weather_icon_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(weather_icon_, LV_ALIGN_CENTER, -72, 86);
+        lv_obj_align(weather_icon_, LV_ALIGN_LEFT_MID, 8, 0);
 
         // 太阳：核心圆 + 4 条射线
         icon_sun_[0] = IconPart(weather_icon_, 10, 10, 5, 0xFFD54A, 0, -2);
@@ -357,21 +367,51 @@ public:
         icon_fog_[0] = IconPart(weather_icon_, 14, 2, 1, 0xB0C0C8, 0, -5);
         icon_fog_[1] = IconPart(weather_icon_, 14, 2, 1, 0xB0C0C8, 0, 0);
         icon_fog_[2] = IconPart(weather_icon_, 14, 2, 1, 0xB0C0C8, 0, 5);
-        // 初始全部隐藏，拿到天气后由 UpdateWeatherIcon 按需显示
         UpdateWeatherIcon(0);
 
-        weather_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(weather_label_, lv_color_hex(0x7FD8DE), 0);
-        lv_label_set_text(weather_label_, "晴");
-        lv_obj_align(weather_label_, LV_ALIGN_CENTER, -38, 86);
-        lv_obj_add_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
+        city_weather_label_ = lv_label_create(city_weather_box_);
+        lv_obj_set_style_text_color(city_weather_label_, lv_color_hex(0x7FD8DE), 0);
+        lv_label_set_text(city_weather_label_, "北京 · 晴 12°C");
+        lv_obj_align(city_weather_label_, LV_ALIGN_LEFT_MID, 32, 0);
+        // 天气行默认就显示（太阳符号 + 占位文字），保证符号一定可见；
+        // 后台拿到真实天气后由 UpdateStatusBar 更新内容。
 
-        temp_label_ = lv_label_create(clock_root_);
-        lv_obj_set_style_text_color(temp_label_, lv_color_hex(0x7FD8DE), 0);
-        lv_label_set_text(temp_label_, "12°C");
-        lv_obj_align(temp_label_, LV_ALIGN_CENTER, 48, 86);
-        lv_obj_add_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(weather_icon_, LV_OBJ_FLAG_HIDDEN);
+        // 中间：霓虹描边卡片放时间，30px 字库 + 中心轴心放大到 2 倍
+        time_card_ = lv_obj_create(clock_root_);
+        lv_obj_set_size(time_card_, 190, 70);
+        lv_obj_set_style_radius(time_card_, 12, 0);
+        lv_obj_set_style_pad_all(time_card_, 0, 0);
+        lv_obj_set_style_bg_color(time_card_, lv_color_hex(0x0C1620), 0);
+        lv_obj_set_style_bg_opa(time_card_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(time_card_, lv_color_hex(0x185FA5), 0);
+        lv_obj_set_style_border_width(time_card_, 1, 0);
+        lv_obj_clear_flag(time_card_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_align(time_card_, LV_ALIGN_CENTER, 0, -18);
+
+        // 小时青色、分钟金色：单 label 内联染色，整体居中
+        time_label_ = lv_label_create(time_card_);
+        lv_label_set_recolor(time_label_, true);
+        lv_obj_set_style_text_font(time_label_, &font_noto_sans_basic_30_4, 0);
+        lv_obj_set_style_text_align(time_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(time_label_, "#7FD8DE 20:##D4A85A 30#");
+        lv_obj_align(time_label_, LV_ALIGN_CENTER, 0, 0);
+        SetScaleFromCenter(time_label_, 512);  // 2.0x，以文字中心为轴，居中不变
+
+        // 日期 + 秒：一个 label，秒每秒刷新
+        // 开启内联染色，只把秒的数字染红，"秒"字保持白色
+        date_label_ = lv_label_create(clock_root_);
+        lv_label_set_recolor(date_label_, true);
+        lv_obj_set_style_text_color(date_label_, lv_color_white(), 0);
+        lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(date_label_, "11/27 周五 #FF4D4F 00#秒");
+        lv_obj_align(date_label_, LV_ALIGN_CENTER, 0, 40);
+
+        // 农历
+        lunar_label_ = lv_label_create(clock_root_);
+        lv_obj_set_style_text_color(lunar_label_, lv_color_hex(0xA8B8C0), 0);
+        lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(lunar_label_, "农历丙午年十月十九");
+        lv_obj_align(lunar_label_, LV_ALIGN_CENTER, 0, 76);
 
         // 后台任务只启动一次（SetupUI 可能被调用多次）
         static bool weather_task_started = false;
@@ -406,11 +446,12 @@ public:
         struct tm* tm = localtime(&now);
         if (tm == nullptr || tm->tm_year < (2025 - 1900)) return;  // 未校时不显示
 
-        char buf[32];
-        // 大号秒数：官方 clock timer 每秒触发一次，这里每次都写
-        // lv_label_set_text 内部对相同文本会跳过重绘，无额外开销
-        snprintf(buf, sizeof(buf), "%02d", tm->tm_sec);
-        lv_label_set_text(sec_label_, buf);
+        // 日期 + 秒：一个 label，秒每秒刷新（tm_wday: 0=周日）
+        char date_text[48];
+        snprintf(date_text, sizeof(date_text), "%02d/%02d %s #FF4D4F %02d#秒",
+                 tm->tm_mon + 1, tm->tm_mday,
+                 kWeek[(tm->tm_wday + 6) % 7], tm->tm_sec);
+        lv_label_set_text(date_label_, date_text);
 
         int cur_min = tm->tm_hour * 60 + tm->tm_min;
         if (!update_all && cur_min == last_clock_min_) {
@@ -421,15 +462,12 @@ public:
         }
         last_clock_min_ = cur_min;
 
-        // 月/日（左） + 星期（右），tm_wday: 0=周日
-        snprintf(buf, sizeof(buf), "%02d/%02d", tm->tm_mon + 1, tm->tm_mday);
-        lv_label_set_text(md_label_, buf);
-        lv_label_set_text(week_label_, kWeek[(tm->tm_wday + 6) % 7]);
-        // 时间
-        snprintf(buf, sizeof(buf), "%02d:", tm->tm_hour);
-        lv_label_set_text(time_hour_label_, buf);
-        snprintf(buf, sizeof(buf), "%02d", tm->tm_min);
-        lv_label_set_text(time_min_label_, buf);
+        // 时间：小时青色、分钟金色，单 label 内联染色，整体居中
+        char time_text[32];
+        snprintf(time_text, sizeof(time_text), "#7FD8DE %02d:##D4A85A %02d#",
+                 tm->tm_hour, tm->tm_min);
+        lv_label_set_text(time_label_, time_text);
+
         // 农历
         LunarDate ld = SolarToLunar(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
         char lunar[48];
@@ -438,24 +476,18 @@ public:
                  ld.leap ? "闰" : "", kLunarMonth[ld.month - 1], kLunarDay[ld.day - 1]);
         lv_label_set_text(lunar_label_, lunar);
 
-        // 天气（按分钟刷新，缓存由后台任务更新）：符号+文字在左，温度在右
+        // 天气：城市 · 天气 温度（按分钟刷新，缓存由后台任务更新）
         if (g_weather_ready.load()) {
             int code = g_weather_code.load();
-            char weather[32];
-            snprintf(weather, sizeof(weather), "%s", WeatherText(code));
-            lv_label_set_text(weather_label_, weather);
+            char city[16];
+            CopyCityDisplay(g_city, city, sizeof(city), 4);
+            char wx[64];
+            snprintf(wx, sizeof(wx), "%s · %s %.0f°C",
+                     city, WeatherText(code), g_weather_temp.load());
+            lv_label_set_text(city_weather_label_, wx);
             UpdateWeatherIcon(code);   // 按天气切换图标（太阳/云/雨/雪/雾）
-            char temp[24];
-            snprintf(temp, sizeof(temp), "%.0f°C", g_weather_temp.load());
-            lv_label_set_text(temp_label_, temp);
-            if (lv_obj_has_flag(weather_label_, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_clear_flag(weather_label_, LV_OBJ_FLAG_HIDDEN);
-            }
-            if (lv_obj_has_flag(temp_label_, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_clear_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
-            }
-            if (lv_obj_has_flag(weather_icon_, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_clear_flag(weather_icon_, LV_OBJ_FLAG_HIDDEN);
+            if (lv_obj_has_flag(city_weather_box_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(city_weather_box_, LV_OBJ_FLAG_HIDDEN);
             }
         }
 
@@ -466,14 +498,12 @@ public:
 
 private:
     lv_obj_t* clock_root_ = nullptr;
-    lv_obj_t* sec_label_ = nullptr;
-    lv_obj_t* md_label_ = nullptr;      // 月/日（左）
-    lv_obj_t* week_label_ = nullptr;    // 星期（右）
-    lv_obj_t* time_hour_label_ = nullptr;
-    lv_obj_t* time_min_label_ = nullptr;
+    lv_obj_t* city_weather_box_ = nullptr;  // 顶部固定宽度天气容器
+    lv_obj_t* city_weather_label_ = nullptr;
+    lv_obj_t* time_card_ = nullptr;         // 霓虹描边卡片
+    lv_obj_t* time_label_ = nullptr;        // 单 label 内联染色
+    lv_obj_t* date_label_ = nullptr;        // 日期 + 秒
     lv_obj_t* lunar_label_ = nullptr;
-    lv_obj_t* weather_label_ = nullptr;     // 天气文字（左）
-    lv_obj_t* temp_label_ = nullptr;        // 温度（右）
     lv_obj_t* weather_icon_ = nullptr;      // 天气图标容器
     lv_obj_t* icon_sun_[5] = {nullptr};     // 太阳核心+4射线
     lv_obj_t* icon_cloud_[3] = {nullptr};   // 云朵3圆
